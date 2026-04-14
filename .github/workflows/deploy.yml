@@ -1,0 +1,132 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to deploy"
+        required: true
+        default: "main"
+      environment:
+        description: "Target environment"
+        required: true
+        default: "staging"
+        type: choice
+        options:
+          - staging
+          - production
+          - rollback
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: ⬇️ Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.branch }}
+
+      # ── Build & Push (skip on rollback) ──────────────────────────────────
+      - name: 🔐 Log in to GitHub Container Registry
+        if: ${{ github.event.inputs.environment != 'rollback' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 🏷️ Extract Docker metadata
+        if: ${{ github.event.inputs.environment != 'rollback' }}
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,prefix=${{ github.event.inputs.branch }}-
+            type=raw,value=latest
+            type=raw,value=${{ github.event.inputs.environment }}
+
+      - name: 🐳 Build and push Docker image
+        if: ${{ github.event.inputs.environment != 'rollback' }}
+        uses: docker/build-push-action@v5
+        with:
+          context: ./app
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      # ── Deploy ────────────────────────────────────────────────────────────
+      - name: 🚀 Deploy container
+        if: ${{ github.event.inputs.environment != 'rollback' }}
+        run: |
+          echo "Deploying to ${{ github.event.inputs.environment }}..."
+          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          docker stop chatops-app 2>/dev/null || true
+          docker rm   chatops-app 2>/dev/null || true
+          docker run -d \
+            --name chatops-app \
+            -p 5000:5000 \
+            -e APP_ENV=${{ github.event.inputs.environment }} \
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          echo "Deployment complete!"
+
+      # ── Rollback ──────────────────────────────────────────────────────────
+      - name: ⏪ Rollback to previous image
+        if: ${{ github.event.inputs.environment == 'rollback' }}
+        run: |
+          echo "Rolling back..."
+          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          docker stop chatops-app 2>/dev/null || true
+          docker rm   chatops-app 2>/dev/null || true
+          docker run -d \
+            --name chatops-app \
+            -p 5000:5000 \
+            -e APP_ENV=staging \
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          echo "Rollback complete!"
+
+      # ── Notifications ─────────────────────────────────────────────────────
+      - name: 🔔 Notify Discord — Success
+        if: success()
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          ENV="${{ github.event.inputs.environment }}"
+          BRANCH="${{ github.event.inputs.branch }}"
+          SHORT_SHA="${{ github.sha }}"
+          SHORT_SHA="${SHORT_SHA:0:7}"
+          REPO="${{ github.repository }}"
+          RUN_URL="https://github.com/${REPO}/actions/runs/${{ github.run_id }}"
+          curl -s -H "Content-Type: application/json" -d "{
+            \"embeds\": [{
+              \"title\": \"✅ Deployment Successful — ${ENV^^}\",
+              \"description\": \"**Branch:** \`${BRANCH}\`\\n**Environment:** \`${ENV}\`\\n**Commit:** \`${SHORT_SHA}\`\",
+              \"color\": 3066993,
+              \"fields\": [{\"name\": \"Logs\", \"value\": \"[View Run](${RUN_URL})\"}]
+            }]
+          }" "$DISCORD_WEBHOOK"
+
+      - name: 🔔 Notify Discord — Failure
+        if: failure()
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          ENV="${{ github.event.inputs.environment }}"
+          REPO="${{ github.repository }}"
+          RUN_URL="https://github.com/${REPO}/actions/runs/${{ github.run_id }}"
+          curl -s -H "Content-Type: application/json" -d "{
+            \"embeds\": [{
+              \"title\": \"❌ Deployment Failed — ${ENV^^}\",
+              \"description\": \"The deployment pipeline failed. Please check the logs.\",
+              \"color\": 15158332,
+              \"fields\": [{\"name\": \"Logs\", \"value\": \"[View Run](${RUN_URL})\"}]
+            }]
+          }" "$DISCORD_WEBHOOK"

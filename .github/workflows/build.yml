@@ -1,0 +1,62 @@
+name: Build & Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to build"
+        required: true
+        default: "main"
+  push:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: ⬇️ Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.branch || github.ref }}
+
+      - name: 🐍 Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 📦 Install dependencies
+        working-directory: ./app
+        run: pip install -r requirements.txt
+
+      - name: 🧪 Run tests
+        working-directory: ./app
+        run: pytest tests/ -v
+
+      - name: 🔔 Notify Discord — Success
+        if: success()
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          BRANCH: ${{ github.event.inputs.branch || 'main' }}
+        run: |
+          curl -s -H "Content-Type: application/json" -d "{
+            \"embeds\": [{
+              \"title\": \"✅ Build Passed\",
+              \"description\": \"**Branch:** \`${BRANCH}\`\\nAll tests passed!\",
+              \"color\": 3066993
+            }]
+          }" "$DISCORD_WEBHOOK"
+
+      - name: 🔔 Notify Discord — Failure
+        if: failure()
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          BRANCH: ${{ github.event.inputs.branch || 'main' }}
+        run: |
+          curl -s -H "Content-Type: application/json" -d "{
+            \"embeds\": [{
+              \"title\": \"❌ Build Failed\",
+              \"description\": \"**Branch:** \`${BRANCH}\`\\nCheck the logs for details.\",
+              \"color\": 15158332
+            }]
+          }" "$DISCORD_WEBHOOK"
